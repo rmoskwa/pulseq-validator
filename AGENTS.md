@@ -12,6 +12,8 @@
 3. **Then route on `id` + `status`** for *what* to fix.
 4. **Treat `skip` as "not applicable," never as a failure.** `warn` and `skip`
    never change the exit code.
+5. **Treat any `warn` on a safety check (`hardware.pns`, `hardware.rf_sar`) as
+   stop-and-review.** These are warn-only proxies: they can never `fail`.
 
 ## Usage
 
@@ -81,7 +83,7 @@ prefix to decide who handles it:
 |---|---|
 | `pass` | the check held |
 | `fail` | the check was violated — **the only status that fails the run** |
-| `warn` | suspicious but format-legal, or an approximate proxy |
+| `warn` | suspicious but format-legal, or an approximate proxy — on a safety check (`hardware.pns`, `hardware.rf_sar`), stop and review |
 | `skip` | not applicable / not measurable for this sequence |
 
 ## Spec mode (asserting your intended values)

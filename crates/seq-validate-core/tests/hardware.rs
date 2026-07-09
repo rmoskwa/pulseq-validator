@@ -246,6 +246,136 @@ fn pns_over_threshold_warns_never_fails() {
     assert!(r.message.contains("PNS") && r.message.contains('%'));
 }
 
+/// The ge-premier SAR budget for the synthetic tests: read from the profile so
+/// the tests track recalibration instead of hardcoding the curated number.
+fn ge_premier_sar_window() -> (Profile, f64, f64) {
+    let p = Profile::by_name("ge-premier").unwrap();
+    let w = p.sar.as_ref().unwrap().windows.first().unwrap().clone();
+    (p, w.window_s, w.b1rms_limit_ut)
+}
+
+/// A block of `duration` seconds whose RF is a rect pulse of `b1_ut` µT for
+/// `dur` seconds starting at the block's start.
+fn rf_block(b1_ut: f64, dur: f64, duration: f64) -> Block {
+    let mut b = empty_block(duration);
+    b.rf = Some(rect_rf(rf_hz(b1_ut), dur, 0.0));
+    b
+}
+
+#[test]
+fn rf_sar_at_least_window_beats_a_fixed_window_on_an_edge_bunched_sequence() {
+    // Two equal RF deposits E at t=0 and t=25 s in a 100 s scan, 20 s window.
+    // A fixed 20 s window can hold only one deposit (E/20); the at-least worst
+    // window spans both over 25 s (2E/25 > E/20) — the semantics that dominate
+    // any vendor segment-snapping.
+    let (p, window_s, budget) = ge_premier_sar_window();
+    assert_eq!(window_s, 20.0, "test geometry assumes the 20 s window");
+    let e = 10.0_f64.powi(2) * 4e-3; // 10 µT rect for 4 ms → E = 0.4 µT²·s
+    let seq = make_seq(vec![rf_block(10.0, 4e-3, 25.0), rf_block(10.0, 4e-3, 75.0)]);
+
+    let r = result_for(&seq, &p, "hardware.rf_sar");
+    let m = r.measured.as_ref().unwrap();
+    let b1rms = m["worst_b1rms_ut"].as_f64().unwrap();
+    let expected = (2.0 * e / 25.0).sqrt();
+    assert!(
+        (b1rms - expected).abs() < 1e-9 * expected,
+        "worst window spans both deposits: {b1rms} vs {expected}"
+    );
+    assert!(
+        b1rms > (e / 20.0).sqrt(),
+        "the at-least window reads hotter than any fixed 20 s window"
+    );
+    assert!((m["window_start_s"].as_f64().unwrap() - 0.0).abs() < 1e-9);
+    assert!((m["window_end_s"].as_f64().unwrap() - 25.0).abs() < 1e-9);
+    let pct = m["pct_of_budget"].as_f64().unwrap();
+    let expected_pct = (expected / budget).powi(2) * 100.0;
+    assert!(
+        (pct - expected_pct).abs() < 1e-9 * expected_pct,
+        "percentage is the power ratio (B1+rms/budget)²: {pct} vs {expected_pct}"
+    );
+    // The per-window breakdown rides in measured data.
+    assert!(m["windows"].as_array().is_some_and(|w| !w.is_empty()));
+}
+
+#[test]
+fn rf_sar_clamps_the_window_to_a_short_scan() {
+    // A 12 s scan against a 20 s profile window: the average must run over the
+    // 12 s the scan actually has, not be diluted by an imaginary 20 s window.
+    let (p, _, _) = ge_premier_sar_window();
+    let e = 10.0_f64.powi(2) * 4e-3;
+    let seq = make_seq(vec![rf_block(10.0, 4e-3, 12.0)]);
+
+    let r = result_for(&seq, &p, "hardware.rf_sar");
+    let m = r.measured.as_ref().unwrap();
+    let b1rms = m["worst_b1rms_ut"].as_f64().unwrap();
+    let expected = (e / 12.0).sqrt();
+    assert!(
+        (b1rms - expected).abs() < 1e-9 * expected,
+        "clamped to the scan duration: {b1rms} vs {expected}"
+    );
+    assert!((m["window_end_s"].as_f64().unwrap() - 12.0).abs() < 1e-9);
+}
+
+#[test]
+fn rf_sar_severity_ladder_warns_past_100_and_harder_past_200_never_fails() {
+    // A constant pulse filling the whole (1 s, clamped) window makes B1+rms equal
+    // the pulse amplitude, so the rungs can be driven directly off the budget.
+    let (p, _, budget) = ge_premier_sar_window();
+
+    // < 100 % of the budget → pass.
+    let seq = make_seq(vec![rf_block(0.9 * budget, 1.0, 1.0)]);
+    let r = result_for(&seq, &p, "hardware.rf_sar");
+    assert_eq!(r.status, Status::Pass, "{}", r.message);
+    assert!(
+        r.message.contains("within the normal-mode budget"),
+        "{}",
+        r.message
+    );
+
+    // ≥ 100 % → warn, naming the normal-mode budget.
+    let seq = make_seq(vec![rf_block(1.3 * budget, 1.0, 1.0)]);
+    let r = result_for(&seq, &p, "hardware.rf_sar");
+    assert_eq!(r.status, Status::Warn, "{}", r.message);
+    assert!(
+        r.message.contains("exceeds the normal-mode budget"),
+        "{}",
+        r.message
+    );
+
+    // ≥ 200 % → still only a warn (never fail), worded harder.
+    let seq = make_seq(vec![rf_block(1.5 * budget, 1.0, 1.0)]);
+    let r = result_for(&seq, &p, "hardware.rf_sar");
+    assert_eq!(
+        r.status,
+        Status::Warn,
+        "an egregious proxy value still never fails"
+    );
+    assert!(
+        r.message.contains("exceeds first-controlled-mode"),
+        "{}",
+        r.message
+    );
+}
+
+#[test]
+fn rf_sar_skips_without_a_sar_model() {
+    // generic-3t carries no curated SAR model → an explicit skip naming it.
+    let seq = make_seq(vec![rf_block(10.0, 4e-3, 1.0)]);
+    let p = Profile::by_name("generic-3t").unwrap();
+    let r = result_for(&seq, &p, "hardware.rf_sar");
+    assert_eq!(r.status, Status::Skip);
+    assert!(r.message.contains("no SAR model"), "{}", r.message);
+}
+
+#[test]
+fn rf_sar_skips_with_no_rf_events() {
+    let (p, _, _) = ge_premier_sar_window();
+    let seq = make_seq(vec![empty_block(1.0)]);
+    let r = result_for(&seq, &p, "hardware.rf_sar");
+    assert_eq!(r.status, Status::Skip);
+    assert!(r.message.contains("no RF events"), "{}", r.message);
+}
+
 #[test]
 fn adc_dwell_skips_when_profile_has_no_positive_raster() {
     // A non-positive ADC raster (overridden here; also reachable from a

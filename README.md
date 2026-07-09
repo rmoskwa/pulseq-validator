@@ -37,8 +37,9 @@ The validator runs four families of checks:
    dimension-general: it follows permuted / non-Cartesian readouts and applies
    per-block rotation extensions.
 3. **Hardware / safety limits** — gradient amplitude, slew rate, ADC dwell vs.
-   raster, B1/duration, dead-time, and an approximate PNS estimate, compared
-   against a selectable **scanner profile**.
+   raster, B1/duration, dead-time, an approximate PNS estimate, and a
+   time-averaged RF power estimate (a SAR proxy: worst-window B1+rms against a
+   calibrated budget), compared against a selectable **scanner profile**.
 4. **Sequence integrity** — raster alignment, block/timing consistency,
    transmit/receive overlaps, and version/signature sanity.
 
@@ -117,6 +118,13 @@ statuses:
 | `warn` | suspicious but format-legal, or an approximate proxy               |
 | `skip` | not applicable / not measurable for this sequence                  |
 
+`warn` never changes the exit code — but a warn on a **safety check**
+(`hardware.pns`, `hardware.rf_sar`) is a stop-and-review condition. Those
+checks are approximate proxies that can never `fail` (a `.seq` file alone
+cannot certify PNS or SAR), so a sequence the scanner's own SAR monitor would
+reject still exits 0, carrying the warn as its only signal. Branch on the exit
+code first, then check for safety warns.
+
 ### Output modes
 
 The default output is a colorized human report. `--verbose` appends each
@@ -141,7 +149,7 @@ into the binary at build time.
 
 `seq-validate --emit-profile <name>` prints that one profile's **full set of
 limit values** as JSON — peak gradient/slew/B1, the raster grid, dead times, and
-the PNS model — resolving names and aliases exactly like `--profile`. Where
+the PNS and SAR models — resolving names and aliases exactly like `--profile`. Where
 `--list-profiles` only enumerates the catalog, `--emit-profile` exposes the
 numbers the checks actually enforce, so a generator or build step can source its
 limits from the same embedded profile. An unknown name is an error (exit 2), never a silent fallback.
@@ -155,7 +163,8 @@ $ seq-validate --emit-profile ge-premier
   "max_grad_mt_m": 50.0,
   "max_slew_t_m_s": 150.0,
   "grad_raster_s": 4e-6,
-  "pns": { "chronaxie_s": 0.0006424, "rheobase": 17.9, "alpha": 0.31 }
+  "pns": { "chronaxie_s": 0.0006424, "rheobase": 17.9, "alpha": 0.31 },
+  "sar": { "windows": [ { "window_s": 20.0, "b1rms_limit_ut": 2.076 } ] }
 }
 ```
 

@@ -44,7 +44,7 @@ pub use ir::{DEFAULT_LARMOR_HZ, Error, Sequence, Signature, TimeRaster, Version,
 
 pub use checks::{Check, CheckCtx, CheckDoc};
 pub use measurements::{Geometry, Measurements};
-pub use profile::{Pns, Profile};
+pub use profile::{Pns, Profile, Sar, SarWindow};
 pub use render::render;
 pub use report::{REPORT_SCHEMA, Report, SCHEMA_VERSION, SequenceMeta, Summary};
 pub use result::{Category, CheckResult, Severity, Status};

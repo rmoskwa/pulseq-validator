@@ -26,6 +26,9 @@
 //! - `dead_time` — RF dead/ring-down and ADC dead-time (the dimension
 //!   `integrity.dead_time` defers here once a profile exists).
 //! - `pns` — a basic, **approximate** PNS estimate (`warn` only; see [`pns_stats`]).
+//! - `rf_sar` — time-averaged RF power (a **SAR proxy**): worst-window B1+rms
+//!   against the profile's calibrated B1+rms budget (`warn` only; see
+//!   [`rf_sar_result`]).
 //!
 //! With no profile, only `hardware.profile` is emitted (a `skip`), keeping the
 //! common file-only report uncluttered while still naming the missing input.
@@ -235,6 +238,113 @@ fn pns_stats(seq: &Sequence, pns: &Pns) -> ([f64; 3], [usize; 3]) {
     (peak, block)
 }
 
+// --- SAR proxy (approximate) ---------------------------------------------------
+
+/// Per-pulse RF energy deposits on the sequence timeline: `(time, energy)` per
+/// RF event in execution order, time in seconds, energy `∫|B1(t)|² dt` in µT²·s
+/// (trapezoid over the envelope's sample times of the squared magnitude, scaled
+/// by the pulse amplitude). Each pulse is treated as a point deposit at its
+/// start: averaging windows are ~10⁴× pulse durations, so boundary straddling
+/// is negligible (documented approximation).
+fn rf_energy_deposits(seq: &Sequence) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for (start, b) in seq.timed() {
+        let Some(rf) = &b.rf else { continue };
+        let sq: Vec<f64> = rf.shape.amp.iter().map(|c| c.norm_sqr()).collect();
+        let ts = &rf.shape.time;
+        let envelope_sq_integral: f64 = ts
+            .iter()
+            .zip(ts.iter().skip(1))
+            .zip(sq.iter().zip(sq.iter().skip(1)))
+            .map(|((t0, t1), (s0, s1))| (t1 - t0) * 0.5 * (s0 + s1))
+            .sum();
+        let amp_ut = ut(rf.amp.abs());
+        out.push((start + rf.delay, amp_ut * amp_ut * envelope_sq_integral));
+    }
+    out
+}
+
+/// The worst averaging window: the contiguous span of duration **≥** `min_win`
+/// (already clamped to the scan duration by the caller) with the highest mean
+/// deposited RF power. Returns `(mean_power [µT²], span_start, span_end)`.
+///
+/// The at-least semantics guarantee no vendor segment-snapping (a window
+/// stretched to whole scan segments) can read hotter than this estimate. Two
+/// exhaustive candidate families cover the optimum:
+/// - deposits spread `< min_win` → the span is pinned to exactly `min_win`:
+///   a linear sliding-window max-sum over the deposits;
+/// - deposits spread `≥ min_win` → the span runs deposit-to-deposit: a
+///   max-mean interval with a minimum-length constraint, solved exactly by
+///   Dinkelbach iteration (each pass a linear prefix-sum sweep with a running
+///   minimum; the ratio strictly improves per pass over a finite candidate
+///   set, so it terminates at the optimum).
+#[allow(clippy::indexing_slicing)] // indices bounded by construction: i ≤ j < n, prefix has n+1 entries
+fn worst_window(deposits: &[(f64, f64)], min_win: f64, total: f64) -> (f64, f64, f64) {
+    let n = deposits.len();
+    if n == 0 || min_win <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut prefix = Vec::with_capacity(n + 1);
+    prefix.push(0.0_f64);
+    let mut acc = 0.0;
+    for &(_, e) in deposits {
+        acc += e;
+        prefix.push(acc);
+    }
+    let t = |i: usize| deposits[i].0;
+
+    // Family 1: all deposits within `min_win` → the span is exactly `min_win`,
+    // placed to cover them (shifted left at the scan's end so it stays inside).
+    let mut best_sum = f64::NEG_INFINITY;
+    let mut best_i = 0;
+    let mut lo = 0;
+    for j in 0..n {
+        while t(j) - t(lo) > min_win {
+            lo += 1;
+        }
+        let sum = prefix[j + 1] - prefix[lo];
+        if sum > best_sum {
+            best_sum = sum;
+            best_i = lo;
+        }
+    }
+    let start = t(best_i).min((total - min_win).max(0.0));
+    let mut best = (best_sum / min_win, start, start + min_win);
+
+    // Family 2: spans running deposit-to-deposit with length ≥ min_win.
+    for _ in 0..64 {
+        // Find the pair (i, j), t_j − t_i ≥ min_win, maximizing the margin
+        // S(i,j) − x·(t_j − t_i) at the current ratio x = best.0.
+        let x = best.0;
+        let mut arg: Option<(usize, usize)> = None;
+        let mut margin = 0.0_f64; // only a strictly positive margin improves on x
+        let (mut min_val, mut min_i) = (f64::INFINITY, 0);
+        let mut i = 0;
+        for j in 0..n {
+            while i <= j && t(j) - t(i) >= min_win {
+                let v = prefix[i] - x * t(i);
+                if v < min_val {
+                    min_val = v;
+                    min_i = i;
+                }
+                i += 1;
+            }
+            let m = (prefix[j + 1] - x * t(j)) - min_val;
+            if m > margin {
+                margin = m;
+                arg = Some((min_i, j));
+            }
+        }
+        let Some((ai, aj)) = arg else { break };
+        let ratio = (prefix[aj + 1] - prefix[ai]) / (t(aj) - t(ai));
+        if ratio <= best.0 {
+            break; // numerical fixpoint: no strict improvement
+        }
+        best = (ratio, t(ai), t(aj));
+    }
+    best
+}
+
 // --- the check ---------------------------------------------------------------
 
 /// Runs every hardware/safety limit against the resolved profile, computing the
@@ -283,6 +393,10 @@ impl Check for Hardware {
                 "hardware.pns",
                 "Approximate per-ramp IEC PNS estimate; warns past normal (80%)/first-controlled (100%) modes, never fails; skips without a PNS model.",
             ),
+            CheckDoc::new(
+                "hardware.rf_sar",
+                "Approximate time-averaged RF power (SAR proxy): worst-window B1+rms against the profile's B1+rms budget; warns past normal-mode (100%)/first-controlled (200%) budgets, never fails; skips without a SAR model.",
+            ),
         ]
     }
 
@@ -300,6 +414,7 @@ impl Check for Hardware {
             rf_b1_result(seq, profile),
             dead_time_result(seq, profile),
             pns_result(seq, profile),
+            rf_sar_result(seq, profile),
         ]
     }
 }
@@ -605,6 +720,104 @@ fn pns_result(seq: &Sequence, p: &Profile) -> CheckResult {
         CheckResult::warn("hardware.pns", format!("{head}; exceeds normal-mode (80%)"))
     } else {
         CheckResult::pass("hardware.pns", format!("{head}; within normal mode (<80%)"))
+    };
+    result.with_measured(measured)
+}
+
+/// `hardware.rf_sar` — time-averaged RF power, a **SAR proxy** (see
+/// [`rf_energy_deposits`] / [`worst_window`]): the worst at-least-window B1+rms
+/// from the RF events, against the profile's calibrated B1+rms budget per
+/// averaging window. The reported percentage is a power ratio —
+/// `(B1+rms / budget)² × 100` — so it tracks the console's SAR percentage, and
+/// the worst window's time bounds mirror the console message. `warn` past the
+/// normal-mode budget (100 %), harder past first-controlled-mode (200 %), never
+/// `fail`: a `.seq` file alone cannot certify SAR (no coil loading, no patient
+/// model). `skip`s when the profile carries no SAR model.
+fn rf_sar_result(seq: &Sequence, p: &Profile) -> CheckResult {
+    let windows = p.sar.as_ref().map(|s| s.windows.as_slice()).unwrap_or(&[]);
+    if windows.is_empty() {
+        return CheckResult::skip(
+            "hardware.rf_sar",
+            "profile defines no SAR model (B1+rms budget per averaging window); \
+             time-averaged RF power not checked",
+        );
+    }
+    let deposits = rf_energy_deposits(seq);
+    if deposits.is_empty() {
+        return CheckResult::skip("hardware.rf_sar", "no RF events to check");
+    }
+
+    // Evaluate every curated window; the worst offender drives the result.
+    struct Eval {
+        window_s: f64,
+        budget_ut: f64,
+        b1rms_ut: f64,
+        pct: f64,
+        start: f64,
+        end: f64,
+    }
+    let evals: Vec<Eval> = windows
+        .iter()
+        .map(|w| {
+            let (mean_power, start, end) = worst_window(
+                &deposits,
+                w.window_s.min(seq.total_duration),
+                seq.total_duration,
+            );
+            let b1rms = mean_power.sqrt();
+            Eval {
+                window_s: w.window_s,
+                budget_ut: w.b1rms_limit_ut,
+                b1rms_ut: b1rms,
+                pct: (b1rms / w.b1rms_limit_ut).powi(2) * 100.0,
+                start,
+                end,
+            }
+        })
+        .collect();
+    let per_window = |e: &Eval| {
+        json!({
+            "window_s": e.window_s,
+            "b1rms_limit_ut": e.budget_ut,
+            "worst_b1rms_ut": e.b1rms_ut,
+            "pct_of_budget": e.pct,
+            "window_start_s": e.start,
+            "window_end_s": e.end,
+        })
+    };
+    let Some(worst) = evals.iter().max_by(|a, b| a.pct.total_cmp(&b.pct)) else {
+        unreachable!("`windows` is non-empty, so `evals` is too")
+    };
+    let pct = worst.pct;
+
+    let mut measured = per_window(worst);
+    if let Some(m) = measured.as_object_mut() {
+        m.insert(
+            "windows".into(),
+            serde_json::Value::Array(evals.iter().map(per_window).collect()),
+        );
+    }
+    let head = format!(
+        "SAR proxy ≈ {pct:.1}% of B1+rms budget ({:.3}–{:.3} s) — worst-window B1+rms \
+         {:.2} µT vs budget {:.2} µT per ≥{:.0} s window (approximate proxy, not a \
+         certifying SAR calculation)",
+        worst.start, worst.end, worst.b1rms_ut, worst.budget_ut, worst.window_s,
+    );
+    let result = if pct >= 200.0 {
+        CheckResult::warn(
+            "hardware.rf_sar",
+            format!("{head}; exceeds first-controlled-mode (200% of the normal-mode budget)"),
+        )
+    } else if pct >= 100.0 {
+        CheckResult::warn(
+            "hardware.rf_sar",
+            format!("{head}; exceeds the normal-mode budget (100%)"),
+        )
+    } else {
+        CheckResult::pass(
+            "hardware.rf_sar",
+            format!("{head}; within the normal-mode budget (<100%)"),
+        )
     };
     result.with_measured(measured)
 }

@@ -26,3 +26,18 @@ pns:
   chronaxie_s: 642.4e-6
   rheobase: 17.9
   alpha: 0.310
+
+# SAR proxy: B1+rms budget per averaging window (see hardware.rf_sar). The
+# budget is an empirical two-point fit to GE SIGNA Premier console RF/SAR
+# readings (113.4% and 149.5%, same session, 2026-07): identical acquisition
+# context for both — same transmit/receive coil configuration, registered
+# patient weight ~90 kg. Solving each reading for the B1+rms at which the
+# console reads 100% gives 2.0812 and 2.0708 µT (0.50% apart); the curated
+# value is their mean. Derivation, recalibration procedure, and the
+# segment-boundary observation:
+# docs/adr/0001-sar-proxy-calibrated-b1rms-budget-warn-only.md.
+sar:
+  windows:
+    - window_s: 20.0        # GE short-term window
+      b1rms_limit_ut: 2.076 # µT at 100% of the normal-mode limit
+

@@ -48,6 +48,32 @@ pub struct Pns {
     pub alpha: f64,
 }
 
+/// One SAR averaging window: the minimum span over which RF power is averaged,
+/// and the B1+rms at which the target scanner's SAR monitor reads 100 % of its
+/// limit. The budget is a **calibrated, source-cited curation number** (fit to
+/// console readings), not a physics constant; the check compares the worst
+/// at-least-`window_s` B1+rms against it (see `crate::hardware`).
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SarWindow {
+    /// Minimum averaging span [s]; clamped to the scan duration when shorter.
+    pub window_s: f64,
+    /// B1+rms [µT] at which the console reads 100 % over this window.
+    pub b1rms_limit_ut: f64,
+}
+
+/// SAR proxy model: the profile's B1+rms budgets, one per averaging window. The
+/// check evaluates every entry and reports the worst offender, so a second
+/// window (e.g. a long-term budget) is appended without a schema change. Only
+/// profiles with scanner-measured calibration carry one; a profile without it
+/// `skip`s the SAR check.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sar {
+    /// The averaging windows to evaluate (all of them; worst wins).
+    pub windows: Vec<SarWindow>,
+}
+
 /// A scanner hardware/safety profile. Field units are SI-adjacent and match the
 /// limit's natural unit (mT/m, T/m/s, µT, seconds) so the numbers read like the
 /// scanner spec; the checks convert the interpreted IR (Hz/m, Hz) into these.
@@ -98,6 +124,11 @@ pub struct Profile {
     /// PNS model parameters, when the profile models PNS.
     #[serde(default)]
     pub pns: Option<Pns>,
+    /// SAR proxy model (B1+rms budget per averaging window), when the profile
+    /// carries a curated calibration. No `--set` override path: a scale knob
+    /// would be an easy way to quietly silence a safety warn.
+    #[serde(default)]
+    pub sar: Option<Sar>,
 }
 
 impl Profile {
@@ -154,6 +185,7 @@ impl Profile {
             rf_ringdown_s: num("rfRingdownTime").unwrap_or(0.0),
             adc_dead_s: num("adcDeadTime").unwrap_or(0.0),
             pns: None,
+            sar: None,
         })
     }
 

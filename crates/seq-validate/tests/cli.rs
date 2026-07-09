@@ -276,8 +276,36 @@ fn profile_selects_scanner_and_runs_hardware_checks() {
         "the resolved profile is named in the report: {stdout}"
     );
     assert!(stdout.contains("hardware.slew_rate"), "stdout: {stdout}");
-    // No hardware failures or warnings on the clean, matching example.
-    assert!(stdout.contains("0 failed, 0 warnings"), "stdout: {stdout}");
+    // No hardware failures — but the RF-dense example (80° excitation every
+    // ~9 ms) genuinely exceeds ge-premier's B1+rms budget, so the warn-only
+    // SAR proxy flags it. That warn is the check working, and exit stays 0.
+    assert!(stdout.contains("0 failed, 1 warnings"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("WARN  hardware.rf_sar"),
+        "the only warning is the SAR proxy: {stdout}"
+    );
+}
+
+#[test]
+fn sar_warn_appears_in_the_report_while_the_exit_code_stays_zero() {
+    // A scanner-measured console rejection (113.4% RF/SAR) must surface as a
+    // hardware.rf_sar warn — but the exit-code contract is unchanged: a
+    // warn-only safety check never drives exit 1 (a .seq alone cannot certify
+    // SAR). Consumers treat a safety warn as stop-and-review (see AGENTS.md).
+    let sar_fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/propeller-fse-axial.seq"
+    );
+    let (code, stdout, _) = run(&[sar_fixture, "--profile", "ge-premier"]);
+    assert_eq!(code, 0, "a safety warn keeps exit 0: {stdout}");
+    assert!(
+        stdout.contains("WARN  hardware.rf_sar"),
+        "the SAR proxy warns on a console-rejected sequence: {stdout}"
+    );
+    assert!(
+        stdout.contains("of B1+rms budget"),
+        "the message reports a percentage of the budget: {stdout}"
+    );
 }
 
 #[test]
