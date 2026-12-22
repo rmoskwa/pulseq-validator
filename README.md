@@ -7,6 +7,9 @@ imaging metrics (TE, TR, flip angle, FOV, matrix, k-space trajectory) together
 with hardware-safety, vendor scanner compatability, and integrity checks.
 
 
+**Inspired and modified from [pulseq-rs](https://github.com/pulseq-frame/pulseq-rs)**
+
+
 
 
 https://github.com/user-attachments/assets/49ee723a-dad0-4e59-9a3a-e5fddacb9231
